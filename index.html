@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>2인 탱크 대포 배틀</title>
+  <style>
+    body { margin:0; font-family:system-ui, sans-serif; background:#0b0f1a; color:#e9eefc; }
+    .wrap { max-width: 920px; margin: 0 auto; padding: 16px; }
+    canvas { width: 100%; height: auto; background: #0f1730; border-radius: 16px; display:block; box-shadow: 0 10px 30px rgba(0,0,0,.35); outline:none; }
+    .hud { display:flex; gap:12px; flex-wrap:wrap; margin: 12px 0; align-items:center; justify-content:space-between; }
+    .card { background:#121c3a; padding:10px 12px; border-radius:14px; border:1px solid rgba(255,255,255,.08); }
+    .btn { cursor:pointer; border:0; border-radius:12px; padding:10px 12px; background:#2a54ff; color:white; font-weight:700; }
+    .btn:active{ transform: translateY(1px); }
+    .small { opacity:.85; font-size: 13px; line-height: 1.4; }
+    kbd { background: rgba(255,255,255,.12); padding: 2px 6px; border-radius: 8px; border:1px solid rgba(255,255,255,.15); }
+    .hp { font-weight:900; letter-spacing:1px; }
+    .statline { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="card small">
+        <div><b>P1(파랑 탱크)</b>: 이동 <kbd>E</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd> / 조준 <kbd>Q</kbd><kbd>W</kbd> / 발사 <kbd>R</kbd></div>
+        <div><b>P2(빨강 탱크)</b>: 이동 <kbd>↑</kbd><kbd>←</kbd><kbd>↓</kbd><kbd>→</kbd> / 조준 <kbd>,</kbd><kbd>.</kbd> / 발사 <kbd>/</kbd></div>
+        <div class="small" style="margin-top:6px;">※ 방향키가 안 먹으면 캔버스를 한 번 클릭해서 포커스 잡아줘.</div>
+      </div>
+
+      <div class="card small">
+        <div class="statline">
+          <span>라운드: <b id="round">1</b></span>
+          <span>점수 P1: <b id="s1">0</b></span>
+          <span>P2: <b id="s2">0</b></span>
+        </div>
+        <div class="statline" style="margin-top:6px;">
+          <span>P1 HP: <span class="hp" id="hp1">❤❤❤❤❤</span></span>
+          <span>P2 HP: <span class="hp" id="hp2">❤❤❤❤❤</span></span>
+        </div>
+      </div>
+
+      <button class="btn" id="restart">리셋</button>
+    </div>
+
+    <canvas id="c" width="900" height="520" tabindex="0"></canvas>
+
+    <div class="card small" style="margin-top:12px">
+      룰: 대포탄으로 상대 HP를 0으로 만들면 라운드 승리! (3점 먼저 얻으면 최종 승)
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const UI = {
+    round: document.getElementById("round"),
+    s1: document.getElementById("s1"),
+    s2: document.getElementById("s2"),
+    hp1: document.getElementById("hp1"),
+    hp2: document.getElementById("hp2"),
+    restart: document.getElementById("restart"),
+  };
+
+  // 경기장(링 대신 아레나)
+  const arena = { x: 120, y: 70, w: 660, h: 380 };
+
+  // 게임 밸런스
+  const WIN_SCORE = 3;
+  const HP_MAX = 5;
+
+  // 탱크 이동
+  const ACC = 0.55;
+  const MAXV = 6.2;
+  const FRICTION = 0.86;
+
+  // 조준
+  const AIM_SPEED = 0.055; // rad/frame-ish (tick에서 dt 보정)
+  const TURRET_LEN = 26;
+
+  // 대포
+  const BULLET_SPEED = 10.5;
+  const BULLET_R = 4.5;
+  const BULLET_LIFE = 1400; // ms
+  const FIRE_COOLDOWN = 420; // ms
+  const HIT_DAMAGE = 1;
+  const HIT_KNOCK = 2.4;
+  const RECOIL = 1.9;
+
+  // 입력
+  const keys = new Set();
+  function wantPrevent(code){ return code.startsWith("Arrow") || code === "Space"; }
+
+  window.addEventListener("keydown", (e) => {
+    if (wantPrevent(e.code)) e.preventDefault();
+    keys.add(e.code);
+  }, { passive: false });
+
+  window.addEventListener("keyup", (e) => keys.delete(e.code), { passive: false });
+
+  canvas.addEventListener("click", () => canvas.focus());
+  canvas.focus();
+
+  const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+  const len = (x,y) => Math.hypot(x,y);
+
+  function hpText(hp){
+    return "❤".repeat(Math.max(0,hp)) + "♡".repeat(Math.max(0,HP_MAX - hp));
+  }
+
+  function makeTank(o){
+    return {
+      name: o.name,
+      color: o.color,
+      x: o.x, y: o.y,
+      vx: 0, vy: 0,
+      w: 36, h: 26,
+      r: 18, // 충돌 반경(대충)
+      hp: HP_MAX,
+      score: 0,
+
+      // 조준(포신 각도)
+      ang: o.ang, // rad
+
+      // 키
+      up:o.up, down:o.down, left:o.left, right:o.right,
+      aimL:o.aimL, aimR:o.aimR,
+      fire:o.fire,
+
+      lastFireAt: -1e9,
+    };
+  }
+
+  const p1 = makeTank({
+    name:"P1", color:"#2a54ff",
+    x: arena.x + arena.w*0.30, y: arena.y + arena.h*0.60,
+    ang: 0,
+    up:"KeyE", left:"KeyS", down:"KeyD", right:"KeyF",
+    aimL:"KeyQ", aimR:"KeyW",
+    fire:"KeyR",
+  });
+
+  const p2 = makeTank({
+    name:"P2", color:"#ff375f",
+    x: arena.x + arena.w*0.70, y: arena.y + arena.h*0.40,
+    ang: Math.PI,
+    up:"ArrowUp", down:"ArrowDown", left:"ArrowLeft", right:"ArrowRight",
+    aimL:"Comma", aimR:"Period",
+    fire:"Slash",
+  });
+
+  let round = 1;
+  let gameOver = false;
+
+  const bullets = []; // {x,y,vx,vy,owner, born}
+
+  function resetRound(winner=null){
+    p1.x = arena.x + arena.w*0.30; p1.y = arena.y + arena.h*0.60;
+    p2.x = arena.x + arena.w*0.70; p2.y = arena.y + arena.h*0.40;
+    p1.vx = p1.vy = p2.vx = p2.vy = 0;
+    p1.ang = 0;
+    p2.ang = Math.PI;
+
+    p1.hp = HP_MAX;
+    p2.hp = HP_MAX;
+
+    p1.lastFireAt = p2.lastFireAt = -1e9;
+
+    bullets.length = 0;
+
+    if (winner){
+      winner.score++;
+      UI.s1.textContent = p1.score;
+      UI.s2.textContent = p2.score;
+      if (winner.score >= WIN_SCORE) gameOver = true;
+      else { round++; UI.round.textContent = round; }
+    }
+
+    syncHUD();
+  }
+
+  function resetAll(){
+    round = 1;
+    gameOver = false;
+    p1.score = 0; p2.score = 0;
+    UI.round.textContent = round;
+    UI.s1.textContent = 0;
+    UI.s2.textContent = 0;
+    resetRound(null);
+  }
+  UI.restart.addEventListener("click", resetAll);
+
+  function syncHUD(){
+    UI.hp1.textContent = hpText(p1.hp);
+    UI.hp2.textContent = hpText(p2.hp);
+  }
+
+  function insideArena(x,y, pad=0){
+    return (
+      x >= arena.x + pad &&
+      x <= arena.x + arena.w - pad &&
+      y >= arena.y + pad &&
+      y <= arena.y + arena.h - pad
+    );
+  }
+
+  function moveTank(t, dt){
+    // 이동 입력 -> 가속
+    let ax = 0, ay = 0;
+    if (keys.has(t.left))  ax -= ACC;
+    if (keys.has(t.right)) ax += ACC;
+    if (keys.has(t.up))    ay -= ACC;
+    if (keys.has(t.down))  ay += ACC;
+
+    // dt 보정(기본 16.67ms 기준)
+    const k = dt / 16.67;
+    t.vx += ax * k;
+    t.vy += ay * k;
+
+    // 속도 제한
+    const v = len(t.vx, t.vy);
+    if (v > MAXV){
+      t.vx = (t.vx / v) * MAXV;
+      t.vy = (t.vy / v) * MAXV;
+    }
+
+    t.x += t.vx * k;
+    t.y += t.vy * k;
+
+    // 경기장 벽 충돌(탱크는 안 나가게)
+    const pad = t.r;
+    if (t.x < arena.x + pad){ t.x = arena.x + pad; t.vx *= -0.2; }
+    if (t.x > arena.x + arena.w - pad){ t.x = arena.x + arena.w - pad; t.vx *= -0.2; }
+    if (t.y < arena.y + pad){ t.y = arena.y + pad; t.vy *= -0.2; }
+    if (t.y > arena.y + arena.h - pad){ t.y = arena.y + arena.h - pad; t.vy *= -0.2; }
+
+    // 마찰
+    t.vx *= Math.pow(FRICTION, k);
+    t.vy *= Math.pow(FRICTION, k);
+  }
+
+  function aimTank(t, dt){
+    const k = dt / 16.67;
+    if (keys.has(t.aimL)) t.ang -= AIM_SPEED * k;
+    if (keys.has(t.aimR)) t.ang += AIM_SPEED * k;
+  }
+
+  function fireTank(t, now){
+    if (!keys.has(t.fire)) return;
+    if (now - t.lastFireAt < FIRE_COOLDOWN) return;
+
+    t.lastFireAt = now;
+
+    const dx = Math.cos(t.ang);
+    const dy = Math.sin(t.ang);
+
+    // 포구 위치
+    const sx = t.x + dx * (TURRET_LEN + 10);
+    const sy = t.y + dy * (TURRET_LEN + 10);
+
+    bullets.push({
+      x: sx, y: sy,
+      vx: dx * BULLET_SPEED,
+      vy: dy * BULLET_SPEED,
+      owner: t,
+      born: now,
+    });
+
+    // 반동
+    t.vx -= dx * RECOIL;
+    t.vy -= dy * RECOIL;
+  }
+
+  function updateBullets(now, dt){
+    const k = dt / 16.67;
+
+    for (let i = bullets.length - 1; i >= 0; i--){
+      const b = bullets[i];
+
+      b.x += b.vx * k;
+      b.y += b.vy * k;
+
+      // 벽 반사(조금 튕김) - 실력겜 느낌
+      if (b.x < arena.x + BULLET_R){ b.x = arena.x + BULLET_R; b.vx *= -1; }
+      if (b.x > arena.x + arena.w - BULLET_R){ b.x = arena.x + arena.w - BULLET_R; b.vx *= -1; }
+      if (b.y < arena.y + BULLET_R){ b.y = arena.y + BULLET_R; b.vy *= -1; }
+      if (b.y > arena.y + arena.h - BULLET_R){ b.y = arena.y + arena.h - BULLET_R; b.vy *= -1; }
+
+      // 수명
+      if (now - b.born > BULLET_LIFE){
+        bullets.splice(i, 1);
+      }
+    }
+  }
+
+  function hitCheck(){
+    // 대포탄 vs 탱크
+    for (let i = bullets.length - 1; i >= 0; i--){
+      const b = bullets[i];
+      const a = b.owner;
+      const v = (a === p1) ? p2 : p1;
+
+      const d = Math.hypot(b.x - v.x, b.y - v.y);
+      if (d <= v.r + BULLET_R){
+        v.hp -= HIT_DAMAGE;
+
+        // 넉백(탄 속도 방향)
+        const sp = len(b.vx, b.vy) || 1;
+        const nx = b.vx / sp;
+        const ny = b.vy / sp;
+        v.vx += nx * HIT_KNOCK;
+        v.vy += ny * HIT_KNOCK;
+
+        bullets.splice(i, 1);
+      }
+    }
+
+    if (p1.hp <= 0 || p2.hp <= 0){
+      resetRound(p1.hp <= 0 ? p2 : p1);
+    }
+  }
+
+  function drawArena(){
+    // 그리드
+    ctx.globalAlpha = 0.18;
+    ctx.beginPath();
+    for (let x=0; x<=canvas.width; x+=30){ ctx.moveTo(x,0); ctx.lineTo(x,canvas.height); }
+    for (let y=0; y<=canvas.height; y+=30){ ctx.moveTo(0,y); ctx.lineTo(canvas.width,y); }
+    ctx.strokeStyle = "#ffffff";
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // 아레나
+    ctx.fillStyle = "rgba(255,255,255,0.05)";
+    ctx.fillRect(arena.x, arena.y, arena.w, arena.h);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(arena.x, arena.y, arena.w, arena.h);
+
+    // 가운데 선
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.setLineDash([10,10]);
+    ctx.beginPath();
+    ctx.moveTo(arena.x + arena.w/2, arena.y);
+    ctx.lineTo(arena.x + arena.w/2, arena.y + arena.h);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  function drawTank(t){
+    // 몸체(탱크)
+    ctx.save();
+    ctx.translate(t.x, t.y);
+
+    // 바디
+    ctx.fillStyle = t.color;
+    ctx.beginPath();
+    roundRect(ctx, -t.w/2, -t.h/2, t.w, t.h, 8);
+    ctx.fill();
+
+    // 바디 하이라이트
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "white";
+    roundRect(ctx, -t.w/2 + 4, -t.h/2 + 4, t.w - 8, 6, 6);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // 궤도(트랙)
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    roundRect(ctx, -t.w/2, t.h/2 - 6, t.w, 10, 6);
+    ctx.fill();
+    roundRect(ctx, -t.w/2, -t.h/2 - 4, t.w, 10, 6);
+    ctx.fill();
+
+    // 포탑
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.beginPath();
+    ctx.arc(0, 0, 10, 0, Math.PI*2);
+    ctx.fill();
+
+    // 포신
+    ctx.rotate(t.ang);
+    ctx.fillStyle = "rgba(255,255,255,0.88)";
+    roundRect(ctx, 6, -4, TURRET_LEN, 8, 4);
+    ctx.fill();
+
+    ctx.restore();
+
+    // 이름
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.font = "800 12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(t.name, t.x, t.y + 4);
+    ctx.textAlign = "left";
+
+    // HP bar
+    ctx.globalAlpha = 0.85;
+    const w = 64, h = 7;
+    const x = t.x - w/2, y = t.y - (t.r + 18);
+    ctx.fillStyle = "rgba(255,255,255,0.18)";
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = "rgba(255,255,255,0.68)";
+    ctx.fillRect(x, y, w * (t.hp / HP_MAX), h);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawBullets(){
+    for (const b of bullets){
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, BULLET_R, 0, Math.PI*2);
+      ctx.fillStyle = "rgba(255,255,255,0.9)";
+      ctx.fill();
+      ctx.globalAlpha = 0.22;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, BULLET_R + 8, 0, Math.PI*2);
+      ctx.fillStyle = "white";
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function roundRect(ctx, x, y, w, h, r){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+    drawArena();
+    drawBullets();
+    drawTank(p1);
+    drawTank(p2);
+
+    ctx.fillStyle = "rgba(255,255,255,0.92)";
+    ctx.font = "800 18px system-ui, sans-serif";
+    ctx.fillText("탱크 대포 배틀", 18, 32);
+
+    if (gameOver){
+      const winner = (p1.score > p2.score) ? "P1(파랑)" : "P2(빨강)";
+      ctx.font = "900 44px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`${winner} 최종 승리!`, canvas.width/2, 64);
+      ctx.font = "650 16px system-ui, sans-serif";
+      ctx.fillText(`리셋 버튼을 눌러 다시 시작`, canvas.width/2, 92);
+      ctx.textAlign = "left";
+    }
+  }
+
+  let last = performance.now();
+  function tick(now){
+    const dt = clamp(now - last, 0, 40);
+    last = now;
+
+    if (!gameOver){
+      aimTank(p1, dt);
+      aimTank(p2, dt);
+
+      moveTank(p1, dt);
+      moveTank(p2, dt);
+
+      fireTank(p1, now);
+      fireTank(p2, now);
+
+      updateBullets(now, dt);
+      hitCheck();
+      syncHUD();
+
+      if (p1.score >= WIN_SCORE || p2.score >= WIN_SCORE) gameOver = true;
+    }
+
+    draw();
+    requestAnimationFrame(tick);
+  }
+
+  resetAll();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
